@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Dual Screen Share with Independent Zoom</title>
+  <!-- PeerJS for WebRTC streaming -->
+  <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { 
+      margin: 0; 
+      background: #121212; 
+      color: #fff;
+      display: flex; 
+      flex-direction: column;
+      height: 100vh; 
+      width: 100vw; 
+      overflow: hidden; 
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+
+    header {
+      background: #1e1e1e;
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #333;
+      z-index: 100;
+    }
+
+    .status-text {
+      font-size: 14px;
+      color: #aaa;
+    }
+
+    .share-container {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    input[type="text"], input[type="password"] {
+      background: #2b2b2b;
+      border: 1px solid #444;
+      color: #fff;
+      padding: 6px 10px;
+      border-radius: 4px;
+      font-size: 13px;
+    }
+
+    input[type="text"] { width: 260px; }
+    input[type="password"] { width: 160px; }
+
+    #stage {
+      display: flex;
+      flex: 1;
+      width: 100%;
+      height: calc(100vh - 53px);
+      overflow: hidden;
+    }
+
+    .video-container {
+      position: relative;
+      width: 50%;
+      height: 100%;
+      overflow: hidden;
+      transition: width 0.3s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: grab;
+      background: #000;
+      border-right: 1px solid #222;
+    }
+
+    .video-container:active { cursor: grabbing; }
+    .video-container.focused { width: 100%; }
+    .video-container.hidden { width: 0%; display: none; }
+
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      transform-origin: center center;
+      transition: transform 0.05s ease-out;
+      pointer-events: none;
+    }
+
+    .controls {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      gap: 8px;
+      z-index: 10;
+      opacity: 0.3;
+      transition: opacity 0.2s ease;
+    }
+
+    .video-container:hover .controls { opacity: 1; }
+
+    .btn {
+      background: rgba(30, 30, 30, 0.85);
+      color: #fff;
+      border: 1px solid #555;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+      backdrop-filter: blur(4px);
+    }
+
+    .btn:hover { background: rgba(255, 255, 255, 0.25); }
+    .btn-primary { background: #2563eb; border-color: #3b82f6; }
+    .btn-primary:hover { background: #1d4ed8; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div id="status" class="status-text">Initializing...</div>
+
+    <!-- Admin Password Input -->
+    <div id="admin-auth" class="share-container" style="display: none;">
+      <input type="password" id="admin-pass-input" placeholder="Admin Password">
+      <button class="btn btn-primary" onclick="unlockAdminHost()">Unlock Host Mode</button>
+    </div>
+
+    <!-- Host Control Buttons -->
+    <div id="host-controls" class="share-container" style="display: none;">
+      <button class="btn btn-primary" id="start-btn" onclick="startHostSharing()">Start Sharing Dual Screens</button>
+      <input type="text" id="share-url" readonly placeholder="Room link will appear here..." style="display:none;">
+      <button class="btn" id="copy-btn" onclick="copyShareLink()" style="display:none;">Copy Link for Team</button>
+    </div>
+  </header>
+
+  <div id="stage">
+    <div class="video-container" id="container1">
+      <div class="controls">
+        <button class="btn" onclick="toggleFocus('container1', 'container2')">Focus / Split</button>
+        <button class="btn" onclick="resetZoom('screen1')">Reset Zoom</button>
+      </div>
+      <video id="screen1" autoplay muted playsinline></video>
+    </div>
+
+    <div class="video-container" id="container2">
+      <div class="controls">
+        <button class="btn" onclick="toggleFocus('container2', 'container1')">Focus / Split</button>
+        <button class="btn" onclick="resetZoom('screen2')">Reset Zoom</button>
+      </div>
+      <video id="screen2" autoplay muted playsinline></video>
+    </div>
+  </div>
+
+  <script>
+    // Configuration
+    const ADMIN_PASSWORD = "admin270416"; // Set your password here
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const roomId = urlParams.get('room');
+    const statusEl = document.getElementById('status');
+
+    const zoomState = {
+      screen1: { scale: 1, posX: 0, posY: 0 },
+      screen2: { scale: 1, posX: 0, posY: 0 }
+    };
+
+    // ----------------------------------------------------
+    // GLOBAL FUNCTIONS (Accessible by buttons)
+    // ----------------------------------------------------
+
+    function unlockAdminHost() {
+      const input = document.getElementById('admin-pass-input').value;
+      if (input === ADMIN_PASSWORD) {
+        document.getElementById('admin-auth').style.display = 'none';
+        document.getElementById('host-controls').style.display = 'flex';
+        statusEl.textContent = "Admin Unlocked. Click 'Start Sharing' to capture screens.";
+      } else {
+        alert("Incorrect Admin Password!");
+        document.getElementById('admin-pass-input').value = "";
+      }
+    }
+
+    async function startHostSharing() {
+      // Security Check: Screen Sharing requires HTTPS or Localhost
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+        alert("Screen sharing is blocked!\n\nReason: Browsers disable screen sharing on local files (file://) or plain http://.\n\nPlease host this file on HTTPS (e.g. GitHub Pages/Vercel) or run via a local web server (http://localhost).");
+        statusEl.textContent = "Error: Secure context (HTTPS or localhost) required.";
+        return;
+      }
+
+      try {
+        statusEl.textContent = "Please select Screen 1 in the browser prompt...";
+        const stream1 = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        document.getElementById('screen1').srcObject = stream1;
+
+        statusEl.textContent = "Please select Screen 2 in the browser prompt...";
+        const stream2 = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        document.getElementById('screen2').srcObject = stream2;
+
+        const generatedRoomId = 'ds-' + Math.random().toString(36).substring(2, 9);
+        
+        const peer1 = new Peer(generatedRoomId + '-s1');
+        const peer2 = new Peer(generatedRoomId + '-s2');
+
+        peer1.on('connection', conn => { peer1.call(conn.peer, stream1); });
+        peer2.on('connection', conn => { peer2.call(conn.peer, stream2); });
+
+        const shareUrl = `${window.location.origin}${window.location.pathname}?room=${generatedRoomId}`;
+        document.getElementById('share-url').value = shareUrl;
+        document.getElementById('share-url').style.display = 'inline-block';
+        document.getElementById('copy-btn').style.display = 'inline-block';
+        document.getElementById('start-btn').style.display = 'none';
+
+        statusEl.textContent = "Live Broadcast Active. Copy link and send to your team!";
+      } catch (err) {
+        console.error("Error capturing screens:", err);
+        statusEl.textContent = "Screen share cancelled or failed: " + err.message;
+      }
+    }
+
+    function copyShareLink() {
+      const input = document.getElementById('share-url');
+      input.select();
+      navigator.clipboard.writeText(input.value);
+      alert('Share link copied to clipboard!');
+    }
+
+    // Initialize View Mode vs Host Mode
+    if (!roomId) {
+      statusEl.textContent = "Host Authentication Required to Share Screens.";
+      document.getElementById('admin-auth').style.display = 'flex';
+    } else {
+      statusEl.textContent = "Viewer Mode: Connecting to live streams...";
+
+      if (typeof Peer === 'undefined') {
+        alert("PeerJS library failed to load. Check your network/adblocker.");
+      } else {
+        const viewerPeer = new Peer();
+        viewerPeer.on('open', () => {
+          viewerPeer.connect(roomId + '-s1');
+          viewerPeer.connect(roomId + '-s2');
+        });
+
+        viewerPeer.on('call', call => {
+          call.answer();
+          call.on('stream', stream => {
+            if (call.peer.endsWith('-s1')) {
+              document.getElementById('screen1').srcObject = stream;
+            } else if (call.peer.endsWith('-s2')) {
+              document.getElementById('screen2').srcObject = stream;
+            }
+            statusEl.textContent = "Connected! Scroll mouse wheel to zoom into any screen.";
+          });
+        });
+      }
+    }
+
+    // Pan & Zoom Controls
+    function enablePanZoom(videoId) {
+      const video = document.getElementById(videoId);
+      const container = video.parentElement;
+      const state = zoomState[videoId];
+      let isDragging = false, startX = 0, startY = 0;
+
+      function applyTransform() {
+        video.style.transform = `translate(${state.posX}px, ${state.posY}px) scale(${state.scale})`;
+      }
+
+      container.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const zoomFactor = e.deltaY * -0.0015;
+        state.scale = Math.min(Math.max(1, state.scale + zoomFactor), 5);
+
+        if (state.scale === 1) {
+          state.posX = 0;
+          state.posY = 0;
+        }
+        applyTransform();
+      }, { passive: false });
+
+      container.addEventListener('mousedown', (e) => {
+        if (state.scale <= 1 || e.target.classList.contains('btn')) return;
+        isDragging = true;
+        startX = e.clientX - state.posX;
+        startY = e.clientY - state.posY;
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        if (!isDragging) return;
+        state.posX = e.clientX - startX;
+        state.posY = e.clientY - startY;
+        applyTransform();
+      });
+
+      window.addEventListener('mouseup', () => { isDragging = false; });
+
+      container.addEventListener('dblclick', (e) => {
+        if (e.target.classList.contains('btn')) return;
+        resetZoom(videoId);
+      });
+    }
+
+    function resetZoom(videoId) {
+      const state = zoomState[videoId];
+      state.scale = 1;
+      state.posX = 0;
+      state.posY = 0;
+      document.getElementById(videoId).style.transform = 'translate(0px, 0px) scale(1)';
+    }
+
+    function toggleFocus(targetId, otherId) {
+      const target = document.getElementById(targetId);
+      const other = document.getElementById(otherId);
+
+      if (target.classList.contains('focused')) {
+        target.classList.remove('focused');
+        other.classList.remove('hidden');
+      } else {
+        target.classList.add('focused');
+        other.classList.add('hidden');
+      }
+    }
+
+    enablePanZoom('screen1');
+    enablePanZoom('screen2');
+  </script>
+</body>
+</html>
